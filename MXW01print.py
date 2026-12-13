@@ -3,9 +3,21 @@ import argparse
 import os
 import math
 from bleak import BleakClient, BleakScanner
+from bleak.backends.device import BLEDevice
 from bleak.exc import BleakError
 from PIL import Image, ImageDraw, ImageFont
 import sys # For exit
+
+try:
+    # dbus-fast ships with bleak on Linux and lets us force the LE bearer.
+    from dbus_fast.aio import MessageBus
+    from dbus_fast import BusType, Message
+    DBUS_FAST_AVAILABLE = True
+except ImportError:
+    DBUS_FAST_AVAILABLE = False
+    MessageBus = None
+    BusType = None
+    Message = None
 
 try:
     from matplotlib import font_manager
@@ -15,7 +27,7 @@ except ImportError:
     font_manager = None # Ensure font_manager exists even if import fails
 
 # --- Constants ---
-DEFAULT_ADDRESS = "48:0F:57:00:00:00" # Default printer address
+DEFAULT_ADDRESS = "48:0F:57:1F:EB:3F" # Default printer address
 CONTROL_WRITE_UUID = "0000ae01-0000-1000-8000-00805f9b34fb" # Write characteristics for commands (printer control)
 NOTIFY_UUID = "0000ae02-0000-1000-8000-00805f9b34fb"        # Notify characteristics for responses (printer status)
 DATA_WRITE_UUID = "0000ae03-0000-1000-8000-00805f9b34fb"     # Write characteristics for bulk data (image/feed data)
@@ -310,6 +322,104 @@ def process_image(img):
     return bytes(processed_data)
 # -----------------------------------------------------------------
 
+# --- BlueZ / Linux LE connection helpers ---
+# Some MXW01 units advertise with the "Simultaneous LE and BR/EDR" flag, so
+# BlueZ tries to connect over classic Bluetooth (BR/EDR) first, which the
+# printer does not support, and the connection times out. Forcing the LE
+# bearer (org.bluez.Bearer.LE1) before handing over to bleak fixes this without
+# needing root or the experimental BlueZ D-Bus interfaces.
+
+async def find_connected_bluez_device(address):
+    """Returns (device_path, connected) for a device already known to BlueZ."""
+    if not DBUS_FAST_AVAILABLE:
+        return None
+    bus = await MessageBus(bus_type=BusType.SYSTEM).connect()
+    try:
+        reply = await bus.call(Message(
+            destination="org.bluez",
+            path="/",
+            interface="org.freedesktop.DBus.ObjectManager",
+            member="GetManagedObjects",
+        ))
+        if reply.message_type.name != "METHOD_RETURN":
+            return None
+        for path, interfaces in reply.body[0].items():
+            dev = interfaces.get("org.bluez.Device1")
+            if dev and dev.get("Address", "").upper() == address.upper():
+                return path, bool(dev.get("Connected", False))
+    except Exception as e:
+        print(f"  Info: Could not query BlueZ for existing devices: {e}")
+    finally:
+        bus.disconnect()
+    return None
+
+async def connect_le_bearer(device_path):
+    """Force an LE (GATT) connection through BlueZ's LE bearer interface."""
+    if not DBUS_FAST_AVAILABLE:
+        return False
+    bus = await MessageBus(bus_type=BusType.SYSTEM).connect()
+    try:
+        await asyncio.wait_for(bus.call(Message(
+            destination="org.bluez",
+            path=device_path,
+            interface="org.bluez.Bearer.LE1",
+            member="Connect",
+        )), timeout=20.0)
+
+        # The Connect() call can return before the link is actually up. Wait
+        # for the bearer to report Connected so bleak doesn't pick BR/EDR.
+        deadline = asyncio.get_running_loop().time() + 15.0
+        while asyncio.get_running_loop().time() < deadline:
+            reply = await bus.call(Message(
+                destination="org.bluez",
+                path=device_path,
+                interface="org.freedesktop.DBus.Properties",
+                member="Get",
+                signature="ss",
+                body=["org.bluez.Bearer.LE1", "Connected"],
+            ))
+            if reply.message_type.name == "METHOD_RETURN" and reply.body[0].value:
+                print("  Forced LE bearer connection.")
+                return True
+            await asyncio.sleep(0.25)
+        print("  Warning: LE bearer connection did not come up.")
+        return False
+    except asyncio.TimeoutError:
+        print("  Warning: Timed out forcing the LE bearer connection.")
+        return False
+    except Exception as e:
+        # AlreadyConnected is fine: the link we want is already up.
+        if "AlreadyConnected" in str(e):
+            return True
+        print(f"  Info: LE bearer connect unavailable ({e}). Falling back to default connect.")
+        return False
+    finally:
+        bus.disconnect()
+
+async def resolve_printer_device(address):
+    """Finds the printer, returning a BLEDevice that bleak can connect to."""
+    print(f"Scanning for {address}...")
+    device = await BleakScanner.find_device_by_address(address, timeout=15.0)
+    if device:
+        return device
+
+    # If the printer is already connected it stops advertising, so look it up
+    # in BlueZ's cache instead of scanning.
+    existing = await find_connected_bluez_device(address)
+    if existing:
+        path, connected = existing
+        print(f"  Found printer in BlueZ cache (connected={connected}).")
+        return BLEDevice(address, None, {"path": path})
+    return None
+
+def print_connection_hint(error):
+    """Adds a human hint for the most common MXW01 connection failures."""
+    text = str(error).lower()
+    if "page-timeout" in text or "page timeout" in text or "connectionattemptfailed" in text:
+        print("Hint: The printer refuses the classic Bluetooth (BR/EDR) connection.")
+        print("      Make sure the official phone app is not connected to it (it only accepts one central at a time),")
+        print("      the printer is awake, and try again.")
+
 # --- Bluetooth Communication ---
 received_responses = {} # Dictionary to store received notifications by command ID
 notification_condition = asyncio.Condition() # Used to wait for specific notifications
@@ -336,9 +446,16 @@ def parse_response(data):
 
 def check_a1_status(payload):
     """Checks the status byte within an A1 response payload."""
-    if not payload or len(payload) < 8: return False
-    ok_byte = payload[6]
-    is_ok = (ok_byte == 0)
+    if not payload: return False
+    # Newer/additional firmware reports an overall status flag at index 12.
+    # Some MXW01 units return a shorter 10-byte payload where index 6 is the
+    # state byte (0 = standby/ready).
+    if len(payload) >= 13:
+        is_ok = (payload[12] == 0)
+    elif len(payload) > 6:
+        is_ok = (payload[6] == 0)
+    else:
+        return False
     print(f"  [Check A1 Status] OK: {is_ok}")
     return is_ok
 
@@ -377,10 +494,10 @@ async def run_print_job(client, img_final, job_description):
     image_height_le = image_height.to_bytes(2, 'little') 
     width_bytes_le = PRINTER_WIDTH_BYTES.to_bytes(2, 'little')
     print_request_data = image_height_le + width_bytes_le
-    cmd_print_request_a9 = create_command_simple(0xA9, print_request_data)
+    cmd_print_request_a9 = create_command_with_crc(0xA9, print_request_data)
     # AD command signals the end of the print data
     end_print_data = bytes([0x00])
-    cmd_end_print_ad = create_command_simple(0xAD, end_print_data)
+    cmd_end_print_ad = create_command_with_crc(0xAD, end_print_data)
 
     # --- Send Commands + Data ---
     try:
@@ -402,12 +519,13 @@ async def run_print_job(client, img_final, job_description):
             except asyncio.TimeoutError: raise ValueError("Timeout waiting for A9 response")
             if not check_a9_status(received_responses.pop(0xA9)): raise ValueError("A9 status check failed")
 
-        # 3. Send Image Data (AE03) in small chunks
-        print(f"Sending image data ({final_data_len} bytes) to {DATA_WRITE_UUID[-12:-8]}...")
-        max_chunk = 20 # Max bytes per write seems limited
+        # 3. Send Image Data (AE03) in small, paced chunks
+        print(f"Sending image data ({final_data_len} bytes) to {DATA_WRITE_UUID}...")
+        max_chunk = min(PRINTER_WIDTH_BYTES, max(20, getattr(ae03_char, "max_write_without_response_size", 20) or 20))
         for j in range(0, len(printer_data), max_chunk):
             chunk = printer_data[j:j + max_chunk]
             await client.write_gatt_char(ae03_char.uuid, chunk, response=False)
+            await asyncio.sleep(0.015)
         print("Finished sending image data.")
 
         # 4. Send End Print Command (AD) -> Wait/Check AA (Print Complete)
@@ -472,10 +590,10 @@ async def run_feed_paper(client, lines_to_feed):
         feed_height_le = current_chunk_lines.to_bytes(2, 'little') 
         width_bytes_le = PRINTER_WIDTH_BYTES.to_bytes(2, 'little')
         print_request_data = feed_height_le + width_bytes_le
-        cmd_feed_request_a9 = create_command_simple(0xA9, print_request_data)
+        cmd_feed_request_a9 = create_command_with_crc(0xA9, print_request_data)
         # AD signals end of data for this chunk
         end_print_data = bytes([0x00]) 
-        cmd_end_feed_ad = create_command_simple(0xAD, end_print_data)
+        cmd_end_feed_ad = create_command_with_crc(0xAD, end_print_data)
 
         # --- Send Commands + Blank Data for Chunk --- 
         chunk_success = False
@@ -499,11 +617,12 @@ async def run_feed_paper(client, lines_to_feed):
                 if not check_a9_status(received_responses.pop(0xA9)): raise ValueError("A9 status check failed")
 
             # 3. Send Blank Data (AE03)
-            print(f"  Sending chunk blank data ({blank_data_len} bytes) to {DATA_WRITE_UUID[-12:-8]}...")
-            max_chunk = 20
+            print(f"  Sending chunk blank data ({blank_data_len} bytes) to {DATA_WRITE_UUID}...")
+            max_chunk = min(PRINTER_WIDTH_BYTES, max(20, getattr(ae03_char, "max_write_without_response_size", 20) or 20))
             for j in range(0, len(blank_data), max_chunk):
                 chunk = blank_data[j:j + max_chunk]
                 await client.write_gatt_char(ae03_char.uuid, chunk, response=False)
+                await asyncio.sleep(0.015)
             print("  Finished sending chunk blank data.")
 
             # 4. Send End Feed Command (AD) -> Wait/Check AA
@@ -664,7 +783,13 @@ async def main(args):
         print(f"Feed paper mode selected: {lines_to_feed} lines")
         print(f"Attempting to connect to printer at {target_address}...")
         try:
-            async with BleakClient(target_address, timeout=20.0) as client:
+            device = await resolve_printer_device(target_address)
+            if device is None:
+                print(f"Error: Printer {target_address} not found. Make sure it is powered on and in range.")
+                sys.exit(1)
+            if isinstance(device.details, dict) and "path" in device.details:
+                await connect_le_bearer(device.details["path"])
+            async with BleakClient(device, timeout=20.0) as client:
                 if not client.is_connected: print("Failed to connect."); sys.exit(1)
                 print(f"Connected to {client.address}")
                 try: await client.start_notify(NOTIFY_UUID, notification_handler)
@@ -674,7 +799,7 @@ async def main(args):
                 print("Stopping notifications..."); await client.stop_notify(NOTIFY_UUID)
                 print("Disconnected.")
                 sys.exit(0 if success else 1)
-        except BleakError as e: print(f"Bluetooth Error: {e}"); sys.exit(1)
+        except BleakError as e: print(f"Bluetooth Error: {e}"); print_connection_hint(e); sys.exit(1)
         except asyncio.TimeoutError: print("Connection timed out."); sys.exit(1)
         except Exception as e: print(f"An unexpected error occurred: {e}"); sys.exit(1)
     
@@ -715,7 +840,13 @@ async def main(args):
     print(f"Attempting to connect to printer at {target_address}...")
     overall_success = False # Assume failure unless all jobs succeed
     try:
-        async with BleakClient(target_address, timeout=20.0) as client:
+        device = await resolve_printer_device(target_address)
+        if device is None:
+            print(f"Error: Printer {target_address} not found. Make sure it is powered on and in range.")
+            sys.exit(1)
+        if isinstance(device.details, dict) and "path" in device.details:
+            await connect_le_bearer(device.details["path"])
+        async with BleakClient(device, timeout=20.0) as client:
             if not client.is_connected: print("Failed to connect."); sys.exit(1)
             print(f"Connected to {client.address}")
             try: await client.start_notify(NOTIFY_UUID, notification_handler)
@@ -740,7 +871,7 @@ async def main(args):
             print("Stopping notifications..."); await client.stop_notify(NOTIFY_UUID)
             print("Disconnected.")
 
-    except BleakError as e: print(f"Bluetooth Error: {e}")
+    except BleakError as e: print(f"Bluetooth Error: {e}"); print_connection_hint(e)
     except asyncio.TimeoutError: print("Connection timed out.")
     except Exception as e: print(f"An unexpected error occurred: {e}")
     

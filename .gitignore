@@ -1,0 +1,24 @@
+# Virtual environments (including the venv created in the project root)
+.venv/
+venv/
+/bin/
+/include/
+/lib/
+/lib64
+/share/
+/pyvenv.cfg
+
+# Python artifacts
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+
+# Generated print previews
+debug_output/
+
+# Editors / OS
+.idea/
+.vscode/
+.DS_Store

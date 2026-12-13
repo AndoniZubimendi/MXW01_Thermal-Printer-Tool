@@ -41,6 +41,18 @@ This script allows you to send print jobs directly from your computer without ne
     pip install -r requirements.txt
     ```
 
+## Linux / BlueZ note
+
+Some MXW01 units advertise with the "Simultaneous LE and BR/EDR" flag even
+though they only support BLE. BlueZ then tries a classic Bluetooth (BR/EDR)
+connection first, which times out with `br-connection-page-timeout`.
+
+The script works around this automatically on Linux: it asks BlueZ for the
+device's LE bearer (`org.bluez.Bearer.LE1`) before connecting with `bleak`. No
+root access or BlueZ experimental options are required. If the connection still
+fails, make sure the official phone app is not connected to the printer (it
+only accepts one central at a time) and that the printer is awake.
+
 ## Finding Your Printer's Address
 
 You need the Bluetooth MAC address of your printer. You can usually find this using your system's Bluetooth scanning tools or other BLE scanning apps on your phone. Look for a device name similar to "MX01W". The address format is typically `XX:XX:XX:XX:XX:XX`.
